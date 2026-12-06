@@ -31,5 +31,263 @@ jobs:
           distribution: 'zulu'
           java-version: '25'
 
+      - name: Prepare runner-local publication verification
+        run: |
+          staging_repo="$(mktemp -d "$RUNNER_TEMP/translationviewdraghelper-maven.XXXXXX")"
+          consumer_dir="$(mktemp -d "$RUNNER_TEMP/translationviewdraghelper-consumer.XXXXXX")"
+          printf 'CI_MAVEN_REPO=%s\nCI_CONSUMER_DIR=%s\n' "$staging_repo" "$consumer_dir" >> "$GITHUB_ENV"
+
       - name: Build and check
-        run: ./gradlew clean build :app:bundleRelease :app:lintRelease :translationviewdraghelper:lintRelease --warning-mode all -Dorg.gradle.java.installations.paths="${{ steps.compilerJdk.outputs.path }},$JAVA_HOME"
+        env:
+          RELEASE_SIGNING_ENABLED: 'false'
+        run: |
+          gradle_args=(
+            --warning-mode all
+            "-Dorg.gradle.java.installations.paths=${{ steps.compilerJdk.outputs.path }},$JAVA_HOME"
+            "-Dmaven.repo.local=$CI_MAVEN_REPO"
+          )
+          ./gradlew clean build check :app:bundleRelease :app:lintRelease :translationviewdraghelper:lintRelease \
+            publishToMavenLocal buildEnvironment :app:buildEnvironment :translationviewdraghelper:buildEnvironment \
+            "${gradle_args[@]}"
+          for module in app translationviewdraghelper; do
+            for variant in debug release; do
+              ./gradlew ":$module:dependencies" --configuration "${variant}RuntimeClasspath" "${gradle_args[@]}"
+            done
+          done
+
+      - name: Generate independent published-AAR consumer
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          from textwrap import dedent
+          import xml.etree.ElementTree as ET
+          from zipfile import ZipFile
+
+          producer = Path(os.environ["GITHUB_WORKSPACE"])
+          repository = Path(os.environ["CI_MAVEN_REPO"])
+          consumer = Path(os.environ["CI_CONSUMER_DIR"])
+          namespace = {"m": "http://maven.apache.org/POM/4.0.0"}
+          android = "{http://schemas.android.com/apk/res/android}"
+          publications = []
+          minimum_sdks = []
+          for pom in sorted(repository.rglob("*.pom")):
+              publication = ET.parse(pom).getroot()
+              if publication.findtext("m:packaging", namespaces=namespace) != "aar":
+                  continue
+              gav = tuple(publication.findtext(f"m:{key}", namespaces=namespace)
+                          for key in ("groupId", "artifactId", "version"))
+              assert all(gav), f"Incomplete publication coordinates: {pom}"
+              aar = pom.with_suffix(".aar")
+              assert aar.is_file(), f"Missing published AAR: {aar}"
+              with ZipFile(aar) as archive:
+                  manifest = ET.fromstring(archive.read("AndroidManifest.xml"))
+              uses_sdk = manifest.find("uses-sdk")
+              assert uses_sdk is not None, f"Missing published uses-sdk: {aar}"
+              minimum_sdks.append(int(uses_sdk.attrib[android + "minSdkVersion"]))
+              publications.append(gav)
+          assert publications, "No staged Maven AAR publications found"
+
+          def write(relative, contents):
+              path = consumer / relative
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_text(dedent(contents).lstrip(), encoding="utf-8")
+
+          # Reuse the producer's plugin and SDK versions, not its projects or classes.
+          (consumer / "gradle").mkdir()
+          shutil.copyfile(producer / "gradle/libs.versions.toml", consumer / "gradle/libs.versions.toml")
+          filters = "\n".join(
+              f"                includeModule({json.dumps(group)}, {json.dumps(artifact)})"
+              for group, artifact, _ in publications
+          )
+          dependencies = "\n".join(
+              f"    implementation({json.dumps(':'.join(gav))})" for gav in publications
+          )
+          write("settings.gradle.kts", dedent("""
+              pluginManagement {
+                  repositories {
+                      google()
+                      mavenCentral()
+                      gradlePluginPortal()
+                  }
+              }
+              dependencyResolutionManagement {
+                  repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+                  repositories {
+                      exclusiveContent {
+                          forRepository {
+                              maven { url = uri(@REPOSITORY@) }
+                          }
+                          filter {
+              @FILTERS@
+                          }
+                      }
+                      google()
+                      mavenCentral()
+                  }
+              }
+              rootProject.name = "published-aar-consumer"
+          """).replace("@REPOSITORY@", json.dumps(repository.as_uri())).replace("@FILTERS@", filters))
+          write("build.gradle.kts", dedent("""
+              plugins {
+                  alias(libs.plugins.android.application)
+                  alias(libs.plugins.kotlinJvm) apply false
+              }
+              android {
+                  namespace = "ci.consumer"
+                  compileSdk {
+                      version = release(libs.versions.compileSdk.get().toInt()) {
+                          minorApiLevel = libs.versions.compileSdkMinor.get().toInt()
+                      }
+                  }
+                  defaultConfig {
+                      applicationId = "ci.consumer"
+                      minSdk = @MIN_SDK@
+                      targetSdk = libs.versions.targetSdk.get().toInt()
+                      versionCode = 1
+                      versionName = "1.0"
+                  }
+                  compileOptions {
+                      sourceCompatibility = JavaVersion.VERSION_17
+                      targetCompatibility = JavaVersion.VERSION_17
+                  }
+              }
+              java {
+                  toolchain {
+                      languageVersion = JavaLanguageVersion.of(17)
+                  }
+              }
+              dependencies {
+              @DEPENDENCIES@
+              }
+          """).replace("@MIN_SDK@", str(max(minimum_sdks))).replace("@DEPENDENCIES@", dependencies))
+          write("gradle.properties", "android.useAndroidX=true\norg.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8\n")
+          write("src/main/AndroidManifest.xml", """
+              <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+                  <application android:label="Publication probe" />
+              </manifest>
+          """)
+          write("src/main/java/ci/consumer/JavaApiProbe.java", """
+              package ci.consumer;
+              import com.commit451.translationviewdraghelper.TranslationViewDragHelper;
+
+              public final class JavaApiProbe {
+                  public static void probe(TranslationViewDragHelper helper) {
+                      helper.setMinVelocity(0f);
+                      helper.cancel();
+                  }
+              }
+          """)
+          write("src/main/kotlin/ci/consumer/KotlinApiProbe.kt", """
+              package ci.consumer
+              import com.commit451.translationviewdraghelper.TranslationViewDragHelper
+
+              fun probe(helper: TranslationViewDragHelper) {
+                  helper.minVelocity = 0f
+                  helper.cancel()
+              }
+          """)
+          print(f"Consumer generated: publications={len(publications)}, minSdk={max(minimum_sdks)}, optionalPeers=0")
+          PY
+
+      - name: Assemble independent consumer and show dependency selection
+        run: |
+          gradle_args=(
+            --project-dir "$CI_CONSUMER_DIR"
+            --warning-mode all
+            "-Dorg.gradle.java.installations.paths=${{ steps.compilerJdk.outputs.path }},$JAVA_HOME"
+            "-Dmaven.repo.local=$CI_MAVEN_REPO"
+          )
+          ./gradlew assembleDebug buildEnvironment "${gradle_args[@]}"
+          ./gradlew dependencies --configuration debugRuntimeClasspath "${gradle_args[@]}"
+
+      - name: Verify wrapper regeneration on CI
+        env:
+          COMPILER_JAVA_HOME: ${{ steps.compilerJdk.outputs.path }}
+          RELEASE_SIGNING_ENABLED: 'false'
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+
+          paths = (
+              Path("gradlew"), Path("gradlew.bat"),
+              Path("gradle/wrapper/gradle-wrapper.jar"),
+              Path("gradle/wrapper/gradle-wrapper.properties"),
+          )
+          committed = {path: path.read_bytes() for path in paths}
+          properties = dict(
+              line.split("=", 1) for line in paths[-1].read_text().splitlines()
+              if line and not line.startswith("#")
+          )
+          url = properties["distributionUrl"].replace("\\:", ":")
+          distribution = re.fullmatch(
+              r"https://services\.gradle\.org/distributions/gradle-(.+)-(bin|all)\.zip", url
+          )
+          assert distribution is not None, "Unrecognized wrapper distribution URL"
+          subprocess.run([
+              "./gradlew", "wrapper", "--rerun-tasks", "--warning-mode", "all",
+              "--gradle-version", distribution[1],
+              "--distribution-type", distribution[2],
+              "--gradle-distribution-url", url,
+              "--gradle-distribution-sha256-sum", properties["distributionSha256Sum"],
+              "--network-timeout", properties["networkTimeout"],
+              "-Dorg.gradle.java.installations.paths="
+              + os.environ["COMPILER_JAVA_HOME"] + "," + os.environ["JAVA_HOME"],
+          ], check=True)
+          for path, expected in committed.items():
+              generated = path.read_bytes()
+              if path.suffix != ".jar":
+                  expected = expected.replace(b"\r\n", b"\n")
+                  generated = generated.replace(b"\r\n", b"\n")
+              assert generated == expected, f"Regenerated wrapper differs: {path}"
+          print("Wrapper regeneration matches checkout: text EOL normalized, JAR byte-exact")
+          PY
+
+      - name: Summarize test and lint XML
+        if: ${{ always() }}
+        run: |
+          python3 - <<'PY'
+          from collections import Counter
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          modules = (Path("app"), Path("translationviewdraghelper"))
+          tests = Counter()
+          test_reports = 0
+          lint = Counter()
+          lint_reports = 0
+          missing_release_lint = []
+          for module in modules:
+              for path in sorted((module / "build/test-results").rglob("TEST-*.xml")):
+                  suite = ET.parse(path).getroot()
+                  assert suite.tag == "testsuite", f"Unexpected test XML format: {path}"
+                  tests.update({key: int(suite.get(key, "0"))
+                                for key in ("tests", "failures", "errors", "skipped")})
+                  test_reports += 1
+              reports = module / "build/reports"
+              for path in sorted(reports.glob("lint-results*.xml")):
+                  report = ET.parse(path).getroot()
+                  assert report.tag == "issues", f"Unexpected lint XML format: {path}"
+                  lint.update(issue.get("severity") for issue in report.findall("issue"))
+                  lint_reports += 1
+              release_lint = reports / "lint-results-release.xml"
+              if not release_lint.is_file():
+                  missing_release_lint.append(str(release_lint))
+
+          print(f"Test XML: files={test_reports}, tests={tests['tests']}, skipped={tests['skipped']}, "
+                f"failures={tests['failures']}, errors={tests['errors']}")
+          if tests["tests"] == 0:
+              print("Zero tests recorded (possibly NO-SOURCE/no XML); not a passing test suite.")
+          elif tests["tests"] == tests["skipped"]:
+              print("All tests skipped; no tests executed.")
+          print(f"Lint XML: files={lint_reports}, errors={lint['Error']}, "
+                f"fatal={lint['Fatal']}, warnings={lint['Warning']}")
+          assert tests["failures"] == 0 and tests["errors"] == 0, "Test failures/errors recorded"
+          assert lint["Error"] == 0 and lint["Fatal"] == 0, "Lint Error/Fatal issues recorded"
+          assert not missing_release_lint, "Missing release lint XML: " + ", ".join(missing_release_lint)
+          PY
